@@ -91,6 +91,39 @@ If using Modal for event-driven execution:
 - `execution/webhooks.json` - Webhook slug to directive mapping
 - `execution/modal_webhook.py` - Modal app
 
+## Orchestrator ("Team Lead") Mode
+
+When `ORCHESTRATOR_ENABLED=1`, the Listener takes on a second role: it plans and dispatches daily social-media work across the DOE-Instagram (`:8421`), DOE-LinkedIn (`:8424`), and DOE-TikTok (`:8423`) agents. This mode is additive — the existing `/chat`, `/webhook/*`, and `/task/*` endpoints still work.
+
+**Directive files that drive it:**
+- `directives/brief_instagram.md` — **independent agenda** for the Instagram agent: purpose, voice, targets, cadence, caps, topics.
+- `directives/brief_linkedin.md` — independent agenda for LinkedIn.
+- `directives/brief_tiktok.md` — independent agenda for TikTok.
+- `directives/team_orchestrator.md` — the SOP the Listener uses when asking Claude to stitch those three briefs into a single day plan.
+
+Each brief is self-contained: the three platforms can have entirely different brand voices, niches, audiences, and schedules. The orchestrator plans all three independently, respecting each brief's own blackouts and cadence.
+
+**Key endpoints (all require `CHAT_API_KEY`):**
+- `POST /orchestrator/plan-day` — regenerate today's plan and schedule its slots. Add `?dry_run=1` to preview without persisting.
+- `GET /orchestrator/plan/{date}` — read a persisted plan.
+- `GET /orchestrator/runs?date=YYYY-MM-DD` — see how each slot ended (which agent sessions were spawned, engagement counts, errors).
+- `POST /orchestrator/run-slot` with `{"slot_id": "..."}` — manually fire a slot now.
+
+**How it works:**
+1. APScheduler (`execution/scheduler.py`) fires `plan_day` once a day at `PLAN_DAY_CRON` in `ORCHESTRATOR_TIMEZONE`.
+2. `orchestrator.plan_day()` sends all three briefs + SOP + last-7-days digest to Claude via `llm_service.get_llm_response`; Claude returns day-plan JSON.
+3. The plan is saved to `.tmp/day_plans/<date>.json` and the `day_plans` / `slot_runs` tables in `.tmp/orchestrator.db`.
+4. Each slot becomes a one-shot APScheduler `date` job. When it fires, `orchestrator.execute_slot` ensures the target agent is up via the Control Centre, then calls `/api/sessions`, `/api/content/drafts`, or `/api/dm/run` on the agent.
+5. Content drafts and DM campaigns are gated through the agents' existing WhatsApp approval flow — the orchestrator never auto-publishes.
+
+**Re-planning on demand:**
+```bash
+curl -X POST http://localhost:8001/orchestrator/plan-day \
+  -H "Authorization: Bearer $CHAT_API_KEY"
+```
+
+**Heartbeat file:** `.tmp/orchestrator_heartbeat.json` — updated every time a job fires.
+
 ## Summary
 
 You sit between human intent (directives) and deterministic execution (Python scripts). Read instructions, make decisions, call tools, handle errors, continuously improve the system.

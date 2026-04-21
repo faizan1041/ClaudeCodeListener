@@ -569,6 +569,143 @@ async def list_tasks(_: bool = Depends(verify_api_key)):
     }
 
 
+# ============== Orchestrator (team-lead) mode ==============
+#
+# Enabled when ORCHESTRATOR_ENABLED=1. Endpoints under /orchestrator/* plan the
+# day across the social agents (Instagram :8421, LinkedIn :8424, TikTok :8423),
+# schedule APScheduler jobs, and dispatch each slot via the Control Centre.
+# See directives/team_orchestrator.md for the SOP and directives/team_brief.md
+# for the brand/niche/cadence configuration.
+
+ORCHESTRATOR_ENABLED = os.getenv("ORCHESTRATOR_ENABLED", "0") == "1"
+
+
+@web_app.on_event("startup")
+def _boot_orchestrator():
+    if not ORCHESTRATOR_ENABLED:
+        logger.info("Orchestrator mode disabled (set ORCHESTRATOR_ENABLED=1 to enable)")
+        return
+    try:
+        from scheduler import start_scheduler
+        start_scheduler()
+        logger.info("Orchestrator mode enabled and scheduler started")
+    except Exception as e:
+        logger.exception("Failed to start orchestrator scheduler: %s", e)
+
+
+@web_app.on_event("shutdown")
+def _shutdown_orchestrator():
+    if not ORCHESTRATOR_ENABLED:
+        return
+    try:
+        from scheduler import shutdown_scheduler
+        shutdown_scheduler()
+    except Exception as e:
+        logger.warning("Scheduler shutdown error: %s", e)
+
+
+def _require_orchestrator():
+    if not ORCHESTRATOR_ENABLED:
+        raise HTTPException(
+            status_code=503,
+            detail="Orchestrator mode disabled. Set ORCHESTRATOR_ENABLED=1 to enable.",
+        )
+
+
+@web_app.post("/orchestrator/plan-day")
+async def orchestrator_plan_day(request: Request, _: bool = Depends(verify_api_key)):
+    """Generate (or regenerate) a day plan and schedule its slots.
+
+    Query params:
+        dry_run=1  — return the plan without persisting or scheduling.
+        date=YYYY-MM-DD — plan a specific date (default: today in ORCHESTRATOR_TIMEZONE).
+    """
+    _require_orchestrator()
+    params = dict(request.query_params)
+    dry_run = params.get("dry_run") in ("1", "true", "True")
+    target_date = params.get("date")
+
+    from orchestrator import plan_day, schedule_plan
+    from scheduler import get_scheduler
+
+    try:
+        plan = plan_day(target_date=target_date, dry_run=dry_run)
+    except Exception as e:
+        logger.exception("plan_day failed")
+        raise HTTPException(status_code=500, detail=f"plan_day failed: {e}")
+
+    scheduled: list[str] = []
+    if not dry_run:
+        sched = get_scheduler()
+        if sched is None:
+            raise HTTPException(status_code=500, detail="Scheduler not running")
+        try:
+            scheduled = schedule_plan(sched, plan)
+        except Exception as e:
+            logger.exception("schedule_plan failed")
+            raise HTTPException(status_code=500, detail=f"schedule_plan failed: {e}")
+
+    return {"plan": plan, "scheduled_jobs": scheduled, "dry_run": dry_run}
+
+
+@web_app.get("/orchestrator/plan/{date}")
+async def orchestrator_get_plan(date: str, _: bool = Depends(verify_api_key)):
+    """Return the persisted day plan for a given date (YYYY-MM-DD)."""
+    _require_orchestrator()
+    import db
+    plan = db.load_day_plan(date)
+    if not plan:
+        raise HTTPException(status_code=404, detail=f"No plan found for {date}")
+    return plan
+
+
+@web_app.get("/orchestrator/runs")
+async def orchestrator_runs(request: Request, _: bool = Depends(verify_api_key)):
+    """List slot runs for a given date (query: ?date=YYYY-MM-DD, default today)."""
+    _require_orchestrator()
+    import db
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(os.getenv("ORCHESTRATOR_TIMEZONE", "Asia/Karachi"))
+    date = request.query_params.get("date") or datetime.now(tz).date().isoformat()
+    return {"date": date, "runs": db.slots_for_date(date)}
+
+
+@web_app.post("/orchestrator/run-slot")
+async def orchestrator_run_slot(request: Request, _: bool = Depends(verify_api_key)):
+    """Manually dispatch a single slot NOW by slot_id, bypassing its scheduled time.
+
+    Body: {"slot_id": "ig-morning"}
+    """
+    _require_orchestrator()
+    payload = await request.json()
+    slot_id = (payload or {}).get("slot_id")
+    if not slot_id:
+        raise HTTPException(status_code=400, detail="slot_id is required")
+
+    import db
+    from orchestrator import execute_slot
+
+    stored = db.get_slot(slot_id)
+    if not stored:
+        raise HTTPException(status_code=404, detail=f"slot {slot_id} not found")
+
+    slot = {
+        "id": stored["slot_id"],
+        "agent": stored["agent"],
+        "kind": stored["kind"],
+        "start_at": stored["start_at"],
+        **(stored.get("params") or {}),
+    }
+
+    # Fire in a background thread so the HTTP call returns quickly — engagement
+    # runs can take 30+ minutes.
+    thread = threading.Thread(
+        target=execute_slot, args=(slot, stored["date"]), daemon=True,
+    )
+    thread.start()
+    return {"status": "dispatched", "slot_id": slot_id}
+
+
 # ============== Local Development ==============
 
 if __name__ == "__main__":
