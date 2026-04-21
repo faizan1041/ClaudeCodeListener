@@ -1,0 +1,20 @@
+{
+  "webhooks": {
+    "slack": {
+      "path": "/webhook/slack",
+      "directive": "message_listener"
+    },
+    "whatsapp": {
+      "path": "/webhook/whatsapp",
+      "directive": "message_listener"
+    },
+    "generic": {
+      "path": "/webhook/generic",
+      "directive": "message_listener"
+    },
+    "chat": {
+      "path": "/chat",
+      "directive": "message_listener"
+    }
+  }
+}
